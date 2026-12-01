@@ -4,6 +4,10 @@ Any key -> PAUSE: the move in progress is cancelled (the arm stops where it is: 
 and nothing else starts. Then:
     Enter / space / c   carry on (the stopped move is planned again from where the arm is)
     q                   stop the run (like Ctrl-C: the saved state is kept, `spice home` after)
+    x                   stop the run and leave the arm where it is (no going home, even --home)
+Esc at any time: EMERGENCY STOP: the move in progress is cancelled and the run ends at once with
+the arm left where it stopped (like a pause then x; the recipe window's STOP button sends it).
+It also ends the pour test (where other keys mean "it pours").
 Ctrl-C still works at any time (and cancels the move in progress too).
 
 The terminal is put in cbreak mode (keys arrive one by one, no Enter needed, Ctrl-C still a
@@ -19,6 +23,8 @@ import tty
 
 GO_KEYS = ('\n', '\r', ' ', 'c', 'C')
 QUIT_KEYS = ('q', 'Q')
+LEAVE_KEYS = ('x', 'X')
+ESTOP_KEY = '\x1b'          # Esc
 
 
 class KeyPause:
@@ -31,6 +37,7 @@ class KeyPause:
         self._pause = threading.Event()
         self._go = threading.Event()
         self._quit = False
+        self.leave = False           # stopped with x / Esc: the arm stays where it is
 
     # ------------------------------------------------------------------ terminal
     def start(self):
@@ -74,7 +81,12 @@ class KeyPause:
             if not ready or not self._on:
                 continue
             key = os.read(self.fd, 1).decode(errors='ignore')
-            if not self._pause.is_set():
+            if key == ESTOP_KEY:
+                self.leave = self._quit = True
+                self._pause.set()
+                self._go.set()
+                self.log('\n*** EMERGENCY STOP (Esc): stopping the arm, ending the run; the arm stays ***')
+            elif not self._pause.is_set():
                 self._go.clear()
                 self._pause.set()
                 self.log('\n*** PAUSE (key pressed): stopping the arm ***')
@@ -82,6 +94,9 @@ class KeyPause:
                 self._go.set()
             elif key in QUIT_KEYS:
                 self._quit = True
+                self._go.set()
+            elif key in LEAVE_KEYS:
+                self.leave = self._quit = True
                 self._go.set()
 
     # ------------------------------------------------------------------ for the task / the mover
@@ -91,6 +106,8 @@ class KeyPause:
     def take(self):
         """A key was pressed since the last call: True, and the pause is cleared (no PAUSED prompt).
         For code that uses a key press as a signal of its own (the pour test: "it is pouring now")."""
+        if self.leave:                              # emergency stop: not "a key", the end
+            raise KeyboardInterrupt('emergency stop')
         if not self._pause.is_set():
             return False
         self._go.clear()
@@ -102,12 +119,14 @@ class KeyPause:
         """If a pause was asked for: wait here until carry on (returns) or q (KeyboardInterrupt)."""
         if not self._pause.is_set():
             return
-        self.log('PAUSED: the arm is stopped. Enter / space / c = carry on, q = stop the run.')
+        if not self.leave:
+            self.log('PAUSED: the arm is stopped. Enter / space / c = carry on, q = stop the run, '
+                     'x = stop and leave the arm here.')
         while not self._go.wait(0.1):
             pass
         quit_, self._quit = self._quit, False
         self._go.clear()
         self._pause.clear()
         if quit_:
-            raise KeyboardInterrupt('stopped from the keyboard (q)')
+            raise KeyboardInterrupt('emergency stop' if self.leave else 'stopped from the keyboard (q)')
         self.log('carrying on')

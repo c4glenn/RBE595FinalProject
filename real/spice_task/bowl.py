@@ -61,9 +61,11 @@ def _ring(hm, row, col, r_in, r_out):
 
 
 def detect_bowl(image, depth, K, D, T_base_cam, table_z, cfg, T_base_ee=None, gripper_clear=0.165,
-                exclude=()):
+                exclude=(), partial=None):
     """(Bowl or None, why). cfg: the bowl block of config/real.yaml. exclude: [(x, y, radius)]
-    discs (the stand, the rack) a bowl's centre cannot be in."""
+    discs (the stand, the rack) a bowl's centre cannot be in. partial: a list that gets
+    (x, y, z, radius, seen) of bowl-sized circles cut off at the picture's edge (too little of the
+    rim in view to tell, but a clear outline where it is): where to look again from."""
     res = float(cfg.get('resolution', 0.002))
     rmin, rmax = (float(d) / 2 for d in cfg['diameter_range'])
     h, w = image.shape[:2]
@@ -78,14 +80,18 @@ def detect_bowl(image, depth, K, D, T_base_cam, table_z, cfg, T_base_ee=None, gr
     best = None
     for _ in range(3):                                        # warp at the guess, then at the rim
         x_range, y_range = view_on_plane(T_base_cam, K, (w, h), z, limit=float(cfg.get('view_limit', 0.6)))
-        best, why = _find(image, pts, K, D, T_base_cam, z, table_z, x_range, y_range, res, rmin, rmax, cfg, exclude)
+        cut = []
+        best, why = _find(image, pts, K, D, T_base_cam, z, table_z, x_range, y_range, res, rmin, rmax, cfg, exclude,
+                          cut)
+        if partial is not None:
+            partial[:] = cut
         if best is None or abs(best.rim_z - z) < 0.005:
             break
         z = best.rim_z
     return best, why
 
 
-def _find(image, pts, K, D, T_base_cam, z, table_z, x_range, y_range, res, rmin, rmax, cfg, exclude):
+def _find(image, pts, K, D, T_base_cam, z, table_z, x_range, y_range, res, rmin, rmax, cfg, exclude, cut=None):
     h, w = image.shape[:2]
     bev = warp_plane(image, T_base_cam, K, D, z, x_range, y_range, res)
     grey = cv2.cvtColor(bev, cv2.COLOR_BGR2GRAY) if bev.ndim == 3 else bev
@@ -118,6 +124,9 @@ def _find(image, pts, K, D, T_base_cam, z, table_z, x_range, y_range, res, rmin,
         seen = float(np.mean(inside))
         if seen < float(cfg.get('min_seen', 0.4)):
             dropped['mostly out of the picture'] = dropped.get('mostly out of the picture', 0) + 1
+            if cut is not None and seen >= 0.1 and \
+                    float(np.mean(edges[v[inside], u[inside]] > 0)) >= float(cfg.get('min_edge_support', 0.5)):
+                cut.append((x, y, z, r_px * res, seen))
             continue
         support = float(np.mean(edges[v[inside], u[inside]] > 0))
         if support < float(cfg.get('min_edge_support', 0.5)):

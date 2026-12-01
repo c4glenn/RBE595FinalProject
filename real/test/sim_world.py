@@ -104,6 +104,12 @@ class World:
             return True
         return False
 
+    def drop(self, T_ee):
+        """The jar slips out of the fingers (they stay where they stalled, like the real gripper)."""
+        b = self.jar_bottom(T_ee)
+        self.held = None
+        self.jar = np.array([b[0], b[1], TABLE_Z])
+
     def release(self, T_ee):
         if self.held is None:
             return
@@ -296,7 +302,7 @@ class FakeIO:
 
     def set_gripper(self, position):
         if position >= 0.5:
-            held = self.world.grasp(self.T_ee)
+            held = self.world.held is not None or self.world.grasp(self.T_ee)
             self.finger = 0.57 if held else position - 0.005
             self.last_grip = {'position': self.finger, 'reached': not held, 'stalled': held}
         else:

@@ -80,6 +80,41 @@ def side_R(heading, camera=None):
     return np.column_stack((x, np.cross(a, x), a))
 
 
+# ------------------------------------------------------------------ side grasp: keep off the rack
+HAND_BACK = 0.12            # the hand (wrist, gripper body, camera) reaches this far behind end_effector_link
+FINGER_PAST = 0.02          # the fingertips reach this far past the side-grasp point
+
+
+def rect_gap(p, centre, x_axis, half):
+    """xy distance from point p to an oriented rectangle (centre, its +x, half sizes); 0 inside."""
+    x = np.asarray(x_axis, float)[:2] / max(np.linalg.norm(np.asarray(x_axis, float)[:2]), 1e-9)
+    y = np.array([-x[1], x[0]])
+    d = np.asarray(p, float)[:2] - np.asarray(centre, float)[:2]
+    return math.hypot(max(abs(d @ x) - half[0], 0.0), max(abs(d @ y) - half[1], 0.0))
+
+
+def side_hand_gap(side, cfg, obstacles, keys=('approach', 'grasp', 'lift')):
+    """Smallest horizontal gap between the hand and the obstacles over the side-grasp poses that
+    are down at jar height (approach, grasp, lift: the hand moves straight between them).
+    The hand is a segment along the approach, from HAND_BACK behind end_effector_link to the
+    fingertips. obstacles: ('disc', xy, radius) (a jar in the rack) or ('rect', centre, x_axis,
+    (half x, half y)) (the rack). -> gap in m from the hand's centre line (inf: no obstacles)."""
+    reach = cfg['gripper'].get('side_reach', cfg['gripper']['reach'])
+    a = side['R'][:, 2]
+    gap = math.inf
+    for key in keys:
+        ee = np.asarray(side[key][:3], float)
+        for t in np.linspace(-HAND_BACK, reach + FINGER_PAST, 30):
+            q = ee + t * a
+            for ob in obstacles:
+                if ob[0] == 'disc':
+                    g = math.dist(q[:2], ob[1][:2]) - ob[2]
+                else:
+                    g = rect_gap(q, ob[1], ob[2], ob[3])
+                gap = min(gap, g)
+    return gap
+
+
 def holes_tip(R_grasp, holes_xy):
     """For a side grasp with orientation R_grasp (side_R) of a jar whose shaker holes point along
     holes_xy (base_link, horizontal, from the lid centre): -> (align, way).
@@ -241,7 +276,9 @@ def top_poses(lid_top, R, cfg, clearance, below=None):
     point = np.asarray(lid_top, float) - [0.0, 0.0, below]
     m = cfg['motion']
     drop = m.get('release_above_mouth')
-    up = m['place_drop'] if drop is None else cfg['rack']['pocket_depth'] + drop
+    # top-held, the jar slides down in the fingers on the way (a few mm): let go higher than the
+    # side grasp's place_drop, still inside the pocket walls, so it is not pushed onto the floor
+    up = m.get('top_place_drop', m['place_drop']) if drop is None else cfg['rack']['pocket_depth'] + drop
     return (as_pose(ee_at(point, R, reach + clearance), R),
             as_pose(ee_at(point, R, reach), R),
             as_pose(ee_at(point, R, reach + up), R))

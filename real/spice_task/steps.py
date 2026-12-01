@@ -44,6 +44,7 @@ from spice_task.bowl import detect_bowl
 from spice_task import task_poses as tp
 from spice_task.config_file import set_line
 from spice_task import labels as spice_labels
+from spice_task.grip_keeper import GripKeeper
 from spice_task.holes import lid_holes
 from spice_task.lid_detector import LidDetector, draw_circle, project
 from spice_task.tags import draw_tags, measure_tags
@@ -81,6 +82,7 @@ class Task:
         self.detector = LidDetector(cfg['lid_detection'], cfg['jar']['lid_diameter'])
         self.state = {}
         self.picture_no = 0
+        self.keeper = GripKeeper(io, cfg)     # keeps the held jar squeezed (spice_task/grip_keeper.py)
         os.makedirs(out_dir, exist_ok=True)
 
     # ================================================================== small helpers
@@ -175,13 +177,12 @@ class Task:
         if self.dry:
             return
         fast = getattr(self.mover, 'speed', None)
-        if slow and fast is not None:
-            self.mover.speed = min(fast, float(self.cfg.get('speed_contact', fast)))
-        try:
+        # the jar in the hand: at most speed_carry like every carry (a look move over the empty
+        # slot at the free speed was enough for it to slide in the fingers)
+        with self.carrying(bool(self.state.get('held'))):
+            if slow and fast is not None:
+                self.mover.speed = min(self.mover.speed, float(self.cfg.get('speed_contact', fast)))
             ok = self.mover.move_cartesian(pose)
-        finally:
-            if fast is not None:
-                self.mover.speed = fast
         if not ok:
             raise StepFailed(f'{what}: straight line not possible (see the MoveIt message above)')
         self.arrived(pose, what)
@@ -193,7 +194,9 @@ class Task:
             raise StepFailed(f'not confirmed: {what}')
         if self.dry:
             return
-        if self.mover.move_cartesian(pose, quiet=True):
+        with self.carrying(holding):
+            ok = self.mover.move_cartesian(pose, quiet=True)
+        if ok:
             self.arrived(pose, what)
             return
         frac = getattr(self.mover, 'last_fraction', None)
@@ -202,11 +205,29 @@ class Task:
             raise StepFailed(f'not confirmed: free move for {what}')
         self.log(f'{what}: no straight line{why}; planning a joint move instead (Pilz PTP, else RRTConnect) '
                  '-- normal for big turns')
-        if not self.mover.move_free(pose):
+        with self.carrying(holding):
+            ok = self.mover.move_free(pose)
+        if not ok:
             raise StepFailed(f'{what}: no collision-free plan (see the MoveIt message above)')
         if getattr(self.mover, 'last_planner', None):
             self.log(f'{what}: moved with {self.mover.last_planner}')
         self.arrived(pose, what)
+
+    @contextlib.contextmanager
+    def carrying(self, holding):
+        """A move with the jar in the hand: at most speed_carry (a joint move across the table at
+        the free speed swings the jar hard enough to pull it out of the fingers)."""
+        fast = getattr(self.mover, 'speed', None)
+        carry = self.cfg.get('speed_carry')
+        if holding and fast is not None and carry:
+            self.mover.speed = min(fast, float(carry))
+            self.mover.cap = float(carry)       # also when the speed slider is turned up
+        try:
+            yield
+        finally:
+            if fast is not None:
+                self.mover.speed = fast
+            self.mover.cap = None
 
     def arrived(self, pose, what, tol_m=0.01, tol_deg=5.0, wait=3.0):
         """MoveIt said 'done': is the hand really there (TF from the joint states)? The controller
@@ -236,9 +257,12 @@ class Task:
         if self.dry:
             self.log(f'{what}: gripper -> {position:.2f} [dry run]')
             return
+        self.keeper.stop()                                # its goals would pre-empt this one
         ok = self.io.set_gripper(position)
         if position < g['moved_min'] and not ok:          # opening must work; closing may stall
             raise StepFailed(f'{what}: the gripper did not open')
+        if position > g['open'] + 0.1:                    # closed on the jar: keep it squeezed
+            self.keeper.start()
 
     def close_on_jar(self, what):
         g = self.cfg['gripper']
@@ -254,10 +278,64 @@ class Task:
                 raise StepFailed(f'{what}: the fingers closed all the way ({r["position"]:.2f}, nothing stopped '
                                  'them): the jar is not between them')
             self.log(f'{what}: the fingers stopped on the jar at {r["position"]:.3f}')
+            self.state['grip_at'] = float(r['position'])
         self.still_holding(what, after_close=True)
+        f = None if self.dry else self.io.finger
+        self.state['grip_settled'] = None if f is None else float(f)      # for lifted_straight()
 
-    def still_holding(self, doing, after_close=False):
-        """The fingers stop on the jar; if it slipped out they close on nothing."""
+    def regrip(self, doing):
+        """Close the gripper again on the jar in the hand. The gripper controller stops when the
+        fingers stall on the jar and then only holds that position: a jar that slips out leaves
+        the fingers where they were, so the finger reading alone cannot tell. Closing again
+        squeezes it fresh (after tipping / shaking it may have turned in the fingers) and, if it is
+        gone, the fingers close all the way: stop right here, not after "placing" nothing."""
+        if self.dry:
+            return
+        self.io.last_grip = None
+        self.gripper(self.cfg['gripper']['closed'], f'{doing}: grip again')
+        time.sleep(0.3)
+        r = getattr(self.io, 'last_grip', None)
+        if r is not None and r['reached'] and not r['stalled']:
+            self.state['held'] = None
+            raise StepFailed(f'{doing}: the jar is no longer in the hand (closing again, the fingers went all the '
+                             f'way to {r["position"]:.2f}): it slipped out on the way. Find it, put it back in the '
+                             'stand (or the rack) by hand, then carry on from the step that picks it up')
+        at, turn = self.state.get('grip_at'), float(self.cfg['gripper'].get('turned_open', 0.06))
+        if r is not None and at is not None and r['position'] < at - turn:
+            # tipped in the fingers (it pushes them open; seen on the arm, also with tape on the jar).
+            # Not a stop: putting it down, the lid is looked at
+            self.log(f'WARNING: {doing}: the jar has tipped in the fingers (closing again they stop at '
+                     f'{r["position"]:.2f}, {at - r["position"]:.2f} wider than at the grasp, {at:.2f}); '
+                     'going on, the placing is checked')
+            self.state['grip_at'] = float(r['position'])     # warn again only if it slips further
+        # stalled = the gripper itself stopped on something: the jar is there, however far the
+        # re-squeeze has closed the fingers on it (0.81 seen on a taped jar)
+        self.still_holding(doing, stalled=r is not None and r['stalled'])
+
+    def lifted_straight(self, doing, back, out, pocket):
+        """Right after lifting the jar out of a pocket: did it tip in the fingers on the way up
+        (fingers pushed open more than gripper.lift_open since they closed on it)? Then it would
+        be carried crooked: it goes back down into the pocket (`back`: the grasp pose), is let go,
+        the hand backs out (`out`) and the step stops, instead of reporting a good grasp."""
+        if self.dry:
+            return
+        at, now = self.state.get('grip_settled'), self.io.finger
+        lim = float(self.cfg['gripper'].get('lift_open', 0.06))
+        if at is None or now is None or at - now <= lim:
+            return
+        self.log(f'{doing}: the jar tipped in the fingers as it came up (fingers {at:.3f} -> {now:.3f}, '
+                 f'{at - now:.2f} wider): putting it back in the {pocket}')
+        self.line(back, f'back down into the {pocket}', slow=True)
+        self.gripper(self.cfg['gripper']['open'], f'let go in the {pocket}')
+        time.sleep(0.5)
+        self.state['held'] = None
+        self.line(out, 'back off the jar', slow=True)
+        raise StepFailed(f'{doing}: the jar tipped in the fingers as it was lifted (fingers opened {at - now:.2f}), '
+                         f'so it was put back in the {pocket}. Check it stands straight there, then run this step again')
+
+    def still_holding(self, doing, after_close=False, stalled=False):
+        """The fingers stop on the jar; if it slipped out they close on nothing. stalled: the
+        gripper's own answer just said it stopped on something (then the reading may be high)."""
         if self.dry:
             return
         g, p = self.cfg['gripper'], self.io.finger
@@ -266,7 +344,7 @@ class Task:
             return
         if p < g['moved_min'] and after_close:
             raise StepFailed(f'{doing}: the fingers did not move ({p:.2f}); gripper not responding?')
-        if p >= g['holding_max']:
+        if p >= g['holding_max'] and not stalled:
             raise StepFailed(f'{doing}: the fingers closed on nothing ({p:.2f} >= {g["holding_max"]})')
         if p < g['open'] + 0.05:
             raise StepFailed(f'{doing}: the gripper is open ({p:.2f}): the jar is not in the hand. Start from '
@@ -537,6 +615,10 @@ class Task:
         """The survey pose (else home), turned 180 deg about the approach if that puts the camera
         outside (away from the robot), when the arm can reach it that way."""
         pose = self.cfg.get('survey') or self.cfg['home']
+        if self.cfg.get('survey') and not self.dry and not (
+                self.mover.reachable(pose) or self.mover.reachable(tp.turn_camera_out(pose, self.camera())[0])):
+            self.log('survey pose out of reach: looking from home instead')
+            pose = self.cfg['home']
         turned, did = tp.turn_camera_out(pose, self.camera())
         if did and (self.dry or self.mover.reachable(turned)):
             self.log('survey: gripper turned 180 deg about its axis so the camera is outside')
@@ -630,6 +712,8 @@ class Task:
                                  'swapped (6 must be left of 7 seen from the arm), or stand.pocket_angle_deg')
 
         rack = tp.rack_pose(tags, cfg)
+        if rack is None and not self.dry:
+            rack, tags = self.look_rack_again(tags)
         top_z = None
         if rack is None:
             self.log('rack tags not both seen: lid height found from the depth, fingers close towards the jar')
@@ -650,7 +734,38 @@ class Task:
         region = tp.rack_region(rack, cfg) if rack is not None else None
         # index mode (--index N) only shows the labels; label mode picks the lid by them
         result = self.look_lids(top_z, label='survey_lids', region=region, read_labels=True)
+        # every jar seen on the rack: step 4 keeps the hand off them (even without the rack tags)
+        self.state['rack_lids'] = [[round(float(v), 4) for v in lid.center] for lid in result.lids]
         return tags, rack, result
+
+    def look_rack_again(self, tags):
+        """Rack tags 6 / 7 not both seen from the survey pose (often the front row of jars, seen at
+        an angle, hides them): find the jars, then look again from right above the rack's front
+        ledge (between the jars and the arm, where the tags are), then back to the survey pose.
+        -> (rack or None, tags)."""
+        cfg = self.cfg
+        ids = list(cfg['tags']['rack_ids'])
+        lids = self.look_lids(None, label='survey_lids_for_rack', read_labels=False).lids
+        if not lids:
+            self.log('rack tags not both seen and no jar found to look near')
+            return None, tags
+        c = np.mean([lid.center for lid in lids], axis=0)
+        x = np.array([c[0], c[1], 0.0]) / max(math.hypot(c[0], c[1]), 1e-9)    # rack +x: away from the arm
+        mid = c + cfg['rack']['tag_x_in_rack'] * x                            # the tags' ledge, roughly
+        mid[2] = c[2] - cfg['jar']['height'] + cfg['rack']['pocket_depth']    # rack top
+        R = tp.top_down_R(np.cross(tp.UP, x)[:2], self.R_current())
+        self.free(self.look_pose(mid, R, cfg['lid_detection']['look_height'] + 0.06),
+                  'camera over the rack tags (not both seen from the survey pose)')
+        time.sleep(0.3)
+        more = self.look_tags(ids, 'rack_tags_again')
+        if all(i in more for i in ids):
+            tags = {**tags, **{i: more[i] for i in ids}}            # both from the same picture
+        rack = tp.rack_pose(tags, cfg)
+        self.log('rack tags: ' + ('both seen from above the rack' if rack is not None else
+                                  'still not both seen (check them with spice vision)'))
+        self.free(self.survey_pose(), 'back to the survey pose')
+        time.sleep(0.5)
+        return rack, tags
 
     def scan(self):
         """--scan (the recipe window): which spices are on the rack. Prints one line
@@ -685,8 +800,10 @@ class Task:
         closing = rack[1] if rack is not None else top
         R = self.pick_top_down(closing[:2], top, lambda R: [self.look_pose(top, R),
                                                             tp.rack_top_poses(top, R, cfg)[1]], 'rack')
-        top = self.aim(top, tp.rack_top_poses, R, 'in the rack', first_free=True,
-                       at_last_look=lambda t: self.take_reference('rack_full', self.rack_pocket(t)))
+        def at_last_look(t):
+            self.take_reference('rack_full', self.rack_pocket(t))
+            self.holes_in_rack(t)                       # camera right over the lid
+        top = self.aim(top, tp.rack_top_poses, R, 'in the rack', first_free=True, at_last_look=at_last_look)
         self.state.update(rack_lid_top=top.tolist(), R_rack=R.tolist())
         self.lid_fresh = True                          # step 2 right after this: no need to look again
 
@@ -791,6 +908,14 @@ class Task:
         slot[2] = top_z + local[2]
         moved = math.dist(slot[:2], top[:2])
         turned = math.degrees(math.atan2(np.cross(old_x, x)[2], old_x @ x))
+        if moved < float(cfg.get('checks', {}).get('rack_moved_min', 0.0)):
+            # measured from another pose than the survey, the tags read a few mm off every time
+            # though the rack has not moved: the slot as seen in step 1 (the jar in it, close up) is
+            # closer than that, and the pocket gives only 1 mm of play
+            self.log(f'rack ({label}): tags read {1000 * moved:.0f} mm, {turned:+.1f} deg from before: within the '
+                     f'tag noise (< {1000 * cfg["checks"]["rack_moved_min"]:.0f} mm), so the slot stays where the jar '
+                     'was seen in it')
+            return top, R
         self.log(f'rack ({label}): slot {1000 * moved:.0f} mm from where it was, rack turned {turned:+.1f} deg')
         if moved > 0.05:
             raise StepFailed(f'rack ({label}) measured {1000 * moved:.0f} mm from before: tags misread, or the rack '
@@ -821,10 +946,12 @@ class Task:
             exclude.append((*self.state['stand_seat'][:2], 0.06))
         if rack is not None:
             exclude.append((*np.asarray(rack[0])[:2], 0.5 * min(self.cfg['rack']['size'][:2])))
+        cut = []
         bowl, why = detect_bowl(image, depth, self.io.K, self.io.D, T_base_cam, self.table_z(), b,
                                 T_base_ee=self.io.ee_pose(),
                                 gripper_clear=self.cfg['lid_detection'].get('gripper_clear', 0.165),
-                                exclude=exclude)
+                                exclude=exclude, partial=cut)
+        self.bowl_cut = cut                 # bowl-sized rims cut off at the picture's edge
         picture = image.copy()
         if bowl is not None:
             draw_circle(picture, bowl.center, bowl.radius, T_base_cam, self.io.K, self.io.D, (0, 165, 255),
@@ -844,6 +971,22 @@ class Task:
         b = self.cfg.get('bowl') or {}
         if not b.get('detect', False):
             return
+        if bowl is None and getattr(self, 'bowl_cut', None) and not self.dry:
+            # a bowl-sized rim cut off at the edge of the survey picture: look from right above it
+            x, y, z, r, seen = max(self.bowl_cut, key=lambda c: c[4])
+            self.log(f'bowl: a bowl-sized rim is cut off at the edge of the picture ({100 * seen:.0f}% of it in '
+                     f'view) around ({x:+.3f}, {y:+.3f}): looking from above it')
+            R = self.R_current()
+            if R[2, 2] > -0.9:
+                R = tp.top_down_R([1.0, 0.0])
+            height = max(self.cfg['lid_detection']['look_height'], (r + 0.03) / math.tan(math.radians(26)))
+            pose = self.look_pose([x, y, z], R, height)
+            if self.mover.reachable(pose):
+                self.free(pose, 'camera over the edge of the survey picture (the bowl?)')
+                time.sleep(0.3)
+                bowl = self.look_bowl('bowl_edge_look', rack)
+            else:
+                self.log('bowl: that look is out of reach')
         if bowl is None and self.cfg.get('bowl_look'):
             self.free(self.cfg['bowl_look'], 'look for the bowl')
             time.sleep(0.3)
@@ -898,13 +1041,18 @@ class Task:
             # resumed (not straight after step 1): the rack / the jar may have moved since
             top, R = self.track_rack(top, R, 'before the pick')
             top = self.jar_in_pocket(top, R, 'before the pick', 'rack')
+            self.holes_in_rack(top)                     # camera right over the lid
             self.state.update(rack_lid_top=top.tolist(), R_rack=R.tolist())
             self.line(tp.rack_top_poses(top, R, self.cfg)[0], 'right above the lid in the rack')
         self.lid_fresh = False
         approach, grasp, _ = tp.rack_top_poses(top, R, self.cfg)
         self.line(grasp, 'down onto the jar in the rack', slow=True)
         self.close_on_jar('top grasp in the rack')
+        # the holes turn with the hand from here: kept in the hand's frame for step 3
+        h = self.state.get('holes_rack')
+        self.state['holes_hand'] = None if h is None else (R.T @ [h[0], h[1], 0.0]).tolist()
         self.line(approach, 'lift it straight out of the rack', slow=True)
+        self.lifted_straight('lifting it out of the rack', grasp, approach, 'rack')
         self.still_holding('lifting it out of the rack')
         self.state['held'] = 'top'
         self.state['grasp_below_top'] = self.cfg['jar']['top_grasp_below_top']
@@ -913,6 +1061,12 @@ class Task:
             self.line(self.look_pose(top, R), 'camera over the (now empty) rack slot')
             now = self.check_pocket('rack', self.rack_pocket(top), False, 'after the pick')
             self.take_reference('rack_empty', self.rack_pocket(top), now)
+
+    def holes_in_rack(self, top):
+        """Steps 1 / 2, the camera right over the lid in the rack: which way its shaker holes point
+        (find_holes), so step 3 can turn the jar with the wrist before it goes in the stand."""
+        h = self.find_holes(top, 'rack')
+        self.state['holes_rack'] = None if h is None else [float(h[0]), float(h[1])]
 
     def held_below(self):
         """How far below the lid top the jar in the hand is held (top grasp: step 2 or step 7)."""
@@ -987,9 +1141,10 @@ class Task:
         R = self.pick_top_down(seat[:2], seat, lambda R: tp.stand_top_poses(seated, R, cfg, below)[0::2], 'stand')
         seat = self.track_stand(seat, R, 'before placing')          # nudged since step 1?
         seated = tp.seated_top(seat, cfg)
+        R = self.turn_for_holes(seated, R, below)       # holes where step 4 / 5 want them
         approach, _, place = tp.stand_top_poses(seated, R, cfg, below)
         self.free(approach, 'carry the jar over the stand', holding=True)
-        self.still_holding('carrying it to the stand')
+        self.regrip('carrying it to the stand')
         self.state['R_stand'] = R.tolist()
 
         lid = self.put_in_pocket('stand', seated, R, cfg['stand']['approach_clearance'], 'after placing')
@@ -1000,13 +1155,12 @@ class Task:
         self.state['stand_lid_top'] = seated.tolist()       # from tag 8 and the stand's shape
         self.viz_jar(seated)
 
-    def side(self, lid_top, R_top, holes=None):
+    def side(self, lid_top, R_top, first=None):
         """Side-grasp poses (task_poses.side_poses) from a direction the arm can reach. Straight
         from the base needs the hand turned side-on close to the base, which the Gen3 lite often
-        cannot do; so other headings and a shorter stand-off are tried (MoveIt IK, no motion).
-        The choice is kept in the state, so step 6 uses the same one.
-        holes (unit xy, from find_holes): approach at right angles to them first (the finger axis
-        along the holes, so tipping puts them at the bottom), and the tip way goes in the state."""
+        cannot do; so other headings and a shorter stand-off are tried (MoveIt IK, no motion), and
+        none whose hand comes near the rack. first: {'heading', 'clear'} to try before those (the
+        one step 3 turned the holes for). The choice is kept in the state, so step 6 uses it."""
         cfg = self.cfg
         keep = self.state.get('side_choice')
         if keep:
@@ -1015,58 +1169,123 @@ class Task:
         clears = [cfg['motion']['approach_clearance']]
         if clears[0] > 0.06:
             clears.append(0.06)
-        tried = []
-        dhs = list(tp.SIDE_HEADINGS_DEG)
-        min_align = float((cfg.get('labels') or {}).get('holes_min_align', 0.7))
-        if holes is not None:
-            # right angles to the holes (either way round), then +-15 / 30 deg off that; then the
-            # usual ones. Each sorted by how well the holes end up at the bottom, then by the turn.
-            hole = math.degrees(math.atan2(holes[1], holes[0]) - base)
-            extra = [hole + side_ + off for side_ in (90, -90) for off in (0, 15, -15, 30, -30)]
-            extra = [(d + 180) % 360 - 180 for d in extra]
-            extra = [round(d) for d in extra if abs(d) <= 120]
-            align = lambda d: tp.holes_tip(tp.side_R(base + math.radians(d), self.camera()), holes)[0]  # noqa: E731
-            dhs = sorted(dict.fromkeys(extra + dhs), key=lambda d: (-round(align(d), 2), abs(d)))
-            good = [d for d in dhs if align(d) >= min_align]
-            dhs = good + [d for d in dhs if d not in good]
-        for clear in clears:
-            for dh in dhs:
-                heading = base + math.radians(dh)
-                side = tp.side_poses(lid_top, cfg, R_top, self.camera(), heading, clear)
-                keys = ('retreat_high_top', 'retreat_high', 'approach', 'grasp', 'lift')
-                if self.dry or all(self.mover.reachable(side[key]) for key in keys):
-                    if dh or clear != clears[0]:
-                        self.log(f'side grasp: from {dh:+d} deg off straight-from-the-base, stand-off '
-                                 f'{100 * clear:.0f} cm' + ('' if holes is not None else
-                                                           ' (the straight one is out of reach)'))
-                    self.state['side_choice'] = {'heading': heading, 'clear': clear}
-                    if holes is not None:
-                        a, way = tp.holes_tip(side['R'], holes)
-                        self.state['pour_way'] = way
-                        self.state['holes_align'] = a
-                        msg = (f'holes: finger axis {math.degrees(math.acos(min(1.0, a))):.0f} deg off them; '
-                               f'tipped {"+" if way > 0 else "-"}, they are at the bottom of the lid')
-                        self.log(msg if a >= min_align else
-                                 f'WARNING: no reachable side grasp lines the fingers up with the holes; {msg} '
-                                 'only partly (move the stand, or turn the jar in it)')
-                    return side
-                tried.append(f'{dh:+d} deg / {100 * clear:.0f} cm')
+        options = [(first['heading'], first['clear'])] if first else []
+        options += [(base + math.radians(dh), clear) for clear in clears for dh in tp.SIDE_HEADINGS_DEG]
+        obstacles = self.rack_obstacles(lid_top)
+        need = float(cfg['motion'].get('side_keepout', 0.06))
+        tried, blocked = [], []
+        for heading, clear in options:
+            dh = round(math.degrees((heading - base + math.pi) % (2 * math.pi) - math.pi))
+            side = tp.side_poses(lid_top, cfg, R_top, self.camera(), heading, clear)
+            gap = tp.side_hand_gap(side, cfg, obstacles)
+            if gap < need:                      # the hand would go over / into the rack's jars
+                blocked.append(f'{dh:+d} deg ({1000 * gap:.0f} mm)')
+                continue
+            keys = ('retreat_high_top', 'retreat_high', 'approach', 'grasp', 'lift')
+            if self.dry or all(self.mover.reachable(side[key]) for key in keys):
+                if blocked:
+                    self.log(f'side grasp: kept off the rack: skipped {len(blocked)} direction(s) whose hand '
+                             f'comes within {1000 * need:.0f} mm of it ({", ".join(dict.fromkeys(blocked))}); '
+                             f'this one: {1000 * gap:.0f} mm')
+                if dh or clear != clears[0]:
+                    self.log(f'side grasp: from {dh:+d} deg off straight-from-the-base, stand-off '
+                             f'{100 * clear:.0f} cm' + (' (the one the holes were turned for)'
+                                                         if first and (heading, clear) == options[0] else ''))
+                self.state['side_choice'] = {'heading': heading, 'clear': clear}
+                return side
+            tried.append(f'{dh:+d} deg / {100 * clear:.0f} cm')
         raise StepFailed('no side grasp around the jar in the stand that the arm can reach (tried '
-                         + ', '.join(tried) + '): move the stand a little further from the arm base')
+                         + ', '.join(dict.fromkeys(tried)) + ')' +
+                         (f' and that keeps the hand {1000 * need:.0f} mm off the rack '
+                          f'(blocked: {", ".join(dict.fromkeys(blocked))})' if blocked else '')
+                         + ': move the stand a little further from the arm base' +
+                         (' and from the rack' if blocked else ''))
 
-    def find_holes(self, top):
-        """The shaker holes of the jar standing in the stand (the camera right above it), two ways:
+    def turn_for_holes(self, seated, R, below):
+        """Step 3, before the jar goes in the stand: the wrist turned about vertical (jar held
+        top-down by the lid, so nothing moves in the hand) so that its shaker holes end up along
+        the finger axis of the usual step-4 side grasp, on the side that goes down when the wrist
+        tips the way it has room for over the bowl. Returns the top-down rotation to place it with:
+        R itself when the holes are not known or no turn works (then it goes in as before)."""
+        hh = self.state.get('holes_hand')
+        self.state.pop('holes_plan', None)
+        if hh is None or self.dry:
+            if hh is None and (self.cfg.get('labels') or {}).get('holes', 'dots') not in ('off', False, None) \
+                    and not self.dry:
+                self.log('holes: not seen in the rack: the jar goes in the stand as it is')
+            return R
+        self.state.pop('side_choice', None)
+        try:
+            side = self.side(seated, R)                 # the usual side grasp, as step 4 would pick it
+        except StepFailed as e:
+            self.log(f'holes: no side grasp to turn them for ({e}); the jar goes in the stand as it is')
+            return R
+        finally:
+            choice = self.state.pop('side_choice', None)
+        x_z = float(side['R'][2, 0])
+        fingers = side['R'][:2, 1]
+        now = (R @ np.asarray(hh, float))[:2]           # where the holes point if placed with R
+        deg = lambda v: math.degrees(math.atan2(v[1], v[0]))  # noqa: E731
+        options = []
+        for way in (1, -1):
+            want = way * x_z * fingers                   # holes_tip: this side goes down tipped `way`
+            turn = (deg(want) - deg(now) + 180) % 360 - 180
+            room = self.pour_room(way, side['lift'])
+            options.append((room is False, room is None, abs(turn), way, turn, room))
+        rejected = []
+        for no_room, _, _, way, turn, room in sorted(options):
+            if no_room:
+                rejected.append(f'tipped {"+" if way > 0 else "-"}: no wrist room over the bowl')
+                continue
+            c, s_ = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+            R_p = np.array([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]]) @ R
+            check = list(tp.stand_top_poses(seated, R_p, self.cfg, below)[0::2]) + [self.look_pose(seated, R_p)]
+            side_p = tp.side_poses(seated, self.cfg, R_p, self.camera(), choice['heading'], choice['clear'])
+            check.append(side_p['retreat_high_top'])    # step 4 turns side-on from there
+            if not all(self.mover.reachable(p) for p in check):
+                rejected.append(f'turned {turn:+.0f} deg: out of reach')
+                continue
+            self.state['holes_plan'] = {'way': way, 'heading': choice['heading'], 'clear': choice['clear']}
+            self.log(f'holes: wrist turned {turn:+.0f} deg before placing, so the side grasp has them along '
+                     f'its fingers and tipping {"+" if way > 0 else "-"} puts them down' +
+                     ('' if room else ' (wrist room over the bowl not checked)') +
+                     (f'; not {"; ".join(rejected)}' if rejected else ''))
+            return R_p
+        self.log(f'holes: no wrist turn works ({"; ".join(rejected)}): the jar goes in the stand as it is, '
+                 'the holes may not point down when poured')
+        return R
+
+    def rack_obstacles(self, lid_top):
+        """What the side-grasping hand must keep off (task_poses.side_hand_gap): the rack (when
+        its tags were seen) and every jar seen on it in the survey, plus the jar's own slot; never
+        anything at the jar being grasped (the stand's cup can look like a lid)."""
+        cfg, st = self.cfg, self.state
+        r = cfg['jar']['lid_diameter'] / 2
+        out = []
+        rack = st.get('rack')
+        if rack:
+            size = cfg['rack']['size']
+            out.append(('rect', np.asarray(rack['centre'], float), np.asarray(rack['x_axis'], float),
+                        (size[0] / 2, size[1] / 2)))
+        for c in list(st.get('rack_lids') or []) + ([st['rack_lid_top']] if st.get('rack_lid_top') else []):
+            if math.dist(c[:2], lid_top[:2]) > 0.07:
+                out.append(('disc', np.asarray(c, float), r))
+        return out
+
+    def find_holes(self, top, where='stand'):
+        """The shaker holes of the jar standing in the rack or the stand (`where`; the camera right
+        above it), two ways:
           text: its label read, holes on the "below the text" side (labels.holes_direction);
           dots: the holes themselves, dark round dots on the lid seen top-down (holes.lid_holes).
         labels.holes picks which one the grasp uses: below_text, dots (text if no dots found),
         compare (text; dots only logged next to it, to see if they agree), off. -> unit xy or None."""
         lc = self.cfg.get('labels') or {}
         mode = lc.get('holes', 'dots')
-        if mode == 'off' or self.dry:
+        if mode in ('off', False, None) or self.dry:          # (a bare YAML off is False)
             return None
         snap = self.io.snapshot(1)
         if snap is None:
-            self.log('holes: no camera picture; side grasp as before')
+            self.log(f'holes in the {where}: no camera picture')
             return None
         image, _, T_base_cam = snap
         K, D = self.io.K, self.io.D
@@ -1084,7 +1303,7 @@ class Task:
         if mode in ('dots', 'compare'):
             holes, top_pic = lid_holes(image, top, self.cfg['jar']['lid_diameter'] / 2, T_base_cam, K, D,
                                        None if best is None else best.quad)
-            self.save_picture('stand_holes_dots', top_pic)
+            self.save_picture(f'{where}_holes_dots', top_pic)
             if holes is not None:
                 dots = holes.direction
         deg = lambda v: math.degrees(math.atan2(v[1], v[0]))  # noqa: E731
@@ -1115,10 +1334,9 @@ class Task:
                 tip = project(np.asarray(top) + [0.025 * v[0], 0.025 * v[1], 0.0], T_base_cam, K, D)[0]
                 cv2.arrowedLine(picture, tuple(int(x) for x in c), tuple(int(x) for x in tip), colour, 3, tipLength=0.3)
                 cv2.putText(picture, name, tuple(int(x) for x in tip), cv2.FONT_HERSHEY_SIMPLEX, 0.6, colour, 2)
-        self.save_picture('stand_holes', picture)
-        self.log('holes (' + mode + '): ' + '; '.join(lines) +
-                 (f'. Grasp uses the {source} direction.' if use is not None else
-                  '. WARNING: hole direction unknown: side grasp as before, the holes may not point down.'))
+        self.save_picture(f'{where}_holes', picture)
+        self.log(f'holes in the {where} (' + mode + '): ' + '; '.join(lines) +
+                 (f'. Using the {source} direction.' if use is not None else '. Hole direction not found.'))
         if use is not None:
             self.state['holes_dir'] = use.tolist()
         return use
@@ -1130,9 +1348,8 @@ class Task:
         # look again: the stand / the jar may have moved since it was put there
         seat = self.track_stand(np.array(self.state['stand_seat']), R_top, 'before the side grasp')
         top = self.jar_in_stand(seat, R_top, 'before the side grasp')
-        self.state.pop('pour_way', None)
-        holes = self.find_holes(top)                # camera is right above the lid now
-        side = self.side(top, R_top, holes)
+        side = self.side(top, R_top, self.state.get('holes_plan'))
+        self.tip_way(top, R_top, side['R'])          # camera is right above the lid now
         # Slide back still top-down, turn side-on there (clear of the jar), come down beside it.
         self.line(side['retreat_high_top'], 'slide back from the jar (top-down)')
         self.free(side['retreat_high'], 'turn side-on')
@@ -1141,8 +1358,38 @@ class Task:
         self.line(side['grasp'], 'in around the jar body', slow=True)
         self.close_on_jar('side grasp in the stand')
         self.line(side['lift'], 'lift it straight out of the stand', slow=True)
+        self.lifted_straight('side grasp: lifting it out of the stand', side['grasp'], side['approach'], 'stand')
         self.still_holding('lifting it out of the stand')
         self.state['held'] = 'side'
+
+    def tip_way(self, top, R_top, R_side):
+        """Step 4: which way tipping puts the shaker holes down with this side grasp (pour_way).
+        The holes as seen now (find_holes), else where step 3 put them (seen in the rack, turned
+        with the hand). Holes on the palm / far side: no way is better, step 5 takes either."""
+        self.state.pop('pour_way', None)
+        self.state.pop('holes_align', None)
+        seen = self.find_holes(top, 'stand')
+        hh = self.state.get('holes_hand')
+        put = None if hh is None else (R_top @ np.asarray(hh, float))[:2]
+        holes = seen if seen is not None else put
+        if holes is None:
+            return
+        deg = lambda v: math.degrees(math.atan2(v[1], v[0]))  # noqa: E731
+        if seen is not None and put is not None:
+            diff = abs((deg(seen) - deg(put) + 180) % 360 - 180)
+            if diff > 45:
+                self.log(f'WARNING: holes seen {diff:.0f} deg from where step 3 turned them (the jar turned '
+                         'in the stand, or a hole look is wrong): going by what is seen now')
+        a, way = tp.holes_tip(R_side, holes)
+        off = math.degrees(math.acos(min(1.0, a)))
+        plan = self.state.get('holes_plan')
+        if a < 0.5:
+            self.log(f'holes: {off:.0f} deg off the finger axis, so they stay level when tipped either way')
+            return
+        self.state.update(pour_way=way, holes_align=a)
+        self.log(f'holes ({"seen" if seen is not None else "from step 3"}): {off:.0f} deg off the finger axis; '
+                 f'tipped {"+" if way > 0 else "-"} they are at the bottom of the lid' +
+                 ('' if not plan or plan['way'] == way else ' (not the way step 3 planned)'))
 
     # ------------------------------------------------------------------ pouring
     def pour_place(self, centre, angles=None, way=None):
@@ -1155,6 +1402,7 @@ class Task:
         if angles is None:
             angles = (tilt, tilt + amp, tilt - amp)
         base = tp.heading_to(centre)
+        no_room = []
         for dh in tp.POUR_HEADINGS_DEG:
             p = tp.pour_poses(centre, cfg, self.camera(), base + math.radians(dh))
             if self.dry:
@@ -1166,16 +1414,81 @@ class Task:
             p['ways'] = [s for s in ((1, -1) if way is None else (way,))
                          if all(self.mover.reachable(tp.turned(p['over'], s * a)) for a in angles)]
             if p['ways']:
+                # the tip is a joint_6-only turn from the joints the arm has over the bowl: that
+                # joint_6 must have room for it (+-149 deg). IK for those joints (and the wrist
+                # flipped: joint_6 180 deg round); the move there then goes to exactly them.
+                q, room = self.over_joints(p['over'], p['ways'], angles)
+                if q is not None:
+                    if not room:
+                        no_room.append(f'{dh:+d} deg')
+                        continue
+                    p['ways'], p['q_over'] = room, q
                 if p['raised'] > 0.001:
                     self.log(f'pour: hand {1000 * p["raised"]:.0f} mm higher than pour.above_rim, so the wrist '
                              f'camera stays {1000 * cfg["pour"].get("camera_clear", 0.02):.0f} mm above the rim '
                              'when the jar is tipped')
                 if dh:
-                    self.log(f'pour: hand from {dh:+d} deg off straight-from-the-base (that one is out of reach)')
+                    self.log(f'pour: hand from {dh:+d} deg off straight-from-the-base' +
+                             (f' (the wrist could not turn the holes-down way from {", ".join(no_room)})'
+                              if no_room else ' (that one is out of reach)'))
                 return p
         raise StepFailed('no hand pose over the bowl that the arm can reach upright and tipped' +
                          ('' if way is None else ' the way that puts the shaker holes down') +
+                         (f' (joint_6 had no room to turn that way from {", ".join(no_room)})' if no_room else '') +
                          ': move the bowl closer to the arm (or lower pour.above_rim)')
+
+    def over_joints(self, over, ways, angles):
+        """Joints for the upright pose over the bowl (IK nearest the current joints: the arm's usual
+        shape, no wrist flip) and the ways of `ways` joint_6 can turn every angle of `angles` from
+        there. -> (joint list, ways), ([], []) if it has no room, (None, ways) if it cannot tell."""
+        ik = getattr(self.mover, 'ik', None)
+        if ik is None or self.dry:
+            return None, ways
+        try:
+            q = ik(over)
+        except RuntimeError:
+            return None, ways
+        if q is None:                           # reachable() said yes: let the planned move decide
+            return None, ways
+        room = self.wrist_room(q['joint_6'], ways, angles)
+        return ([q[j] for j in ARM_JOINTS], room) if room else ([], [])
+
+    @staticmethod
+    def wrist_room(q6, ways, angles):
+        """The ways of `ways` joint_6 can turn every angle of `angles` from q6 (+-149 deg)."""
+        lim = JOINT6_LIMIT - 0.03
+        return [s for s in ways if all(abs(q6 + s * a) <= lim for a in angles)]
+
+    def pour_angles(self):
+        pr = self.cfg['pour']
+        if self.pour_test:
+            return math.radians(pr['test_start_deg']), math.radians(pr['test_max_deg'])
+        tilt, amp = math.radians(pr['tilt_deg']), math.radians(pr['shake_deg'])
+        return tilt, tilt + amp, tilt - amp
+
+    def pour_room(self, way, lift):
+        """Step 3, before turning the holes for the side grasp: once lifted (`lift`) and carried over the bowl in
+        the arm's usual shape, can joint_6 tip it `way` (the way that puts the holes down)? The two
+        hole-aligned grasps (opposite sides of the jar) need opposite ways, and over the bowl the
+        wrist often has room for only one. -> True / False, None if it cannot tell (no IK, no
+        bowl yet, a run without pouring)."""
+        ik = getattr(self.mover, 'ik', None)
+        bowl = self.state.get('bowl')
+        if ik is None or self.dry or not bowl or 5 not in getattr(self, 'steps', (5,)):
+            return None
+        try:
+            q_lift = ik(lift)
+        except RuntimeError:
+            return None
+        if q_lift is None:
+            return None
+        centre = np.array(bowl['centre'])
+        base = tp.heading_to(centre)
+        for dh in tp.POUR_HEADINGS_DEG:
+            q = ik(tp.pour_poses(centre, self.cfg, self.camera(), base + math.radians(dh))['over'], seed=q_lift)
+            if q is not None and self.wrist_room(q['joint_6'], (way,), self.pour_angles()):
+                return True
+        return False
 
     def tip_direction(self, q6, turn, ways=(1, -1)):
         """+1 / -1: a way (of `ways`: the ones IK found collision-free) joint_6 can turn `turn` rad
@@ -1197,12 +1510,14 @@ class Task:
             raise StepFailed(f'not confirmed: {what}')
         if self.dry:
             return
-        if q_over is not None and hasattr(self.mover, 'move_to_joints'):
-            q = list(q_over)
-            q[5] += angle
-            ok = self.mover.move_to_joints(ARM_JOINTS, q, tolerance=0.005)
-        else:
-            ok = self.mover.move_cartesian(pose)
+        # at most speed_carry: tipped / shaken at the free speed, the jar turned in the fingers
+        with self.carrying(True):
+            if q_over is not None and hasattr(self.mover, 'move_to_joints'):
+                q = list(q_over)
+                q[5] += angle
+                ok = self.mover.move_to_joints(ARM_JOINTS, q, tolerance=0.005)
+            else:
+                ok = self.mover.move_cartesian(pose)
         if not ok:
             raise StepFailed(f'{what}: the wrist turn failed (see the MoveIt message above)')
         self.arrived(pose, what)
@@ -1230,8 +1545,7 @@ class Task:
         T = self.io.ee_pose()
         if T[2, 3] < over[2] - 0.005:
             self.line(tp.as_pose(T[:3, 3] + [0.0, 0.0, over[2] - T[2, 3]], T[:3, :3]), 'up to carrying height')
-        self.free(over, 'carry the jar over the bowl (upright)', holding=True)
-        self.still_holding('carrying it to the bowl')
+        self.carry_over_bowl(p, up=False)
         q_over = None if self.dry else self.arm_joints()
         s = self.tip_direction(None if q_over is None else q_over[5], tilt + amp, p['ways'])
         self.turn_wrist(over, q_over, s * tilt, 'tip the jar over the bowl')
@@ -1242,15 +1556,29 @@ class Task:
             self.turn_wrist(over, q_over, s * (tilt + amp), f'shake {k + 1}/{n}', ask=False)
             self.turn_wrist(over, q_over, s * (tilt - amp), f'shake {k + 1}/{n} back', ask=False)
         self.turn_wrist(over, q_over, 0.0, 'jar upright again', ask=False)
-        self.still_holding('after shaking')
+        self.regrip('after shaking')
 
-    def carry_over_bowl(self, over):
-        """Up out of the stand (above the rim height), then across to `over`, still upright."""
+    def carry_over_bowl(self, p, up=True):
+        """Up out of the stand (above the rim height), then across to p['over'], still upright: to
+        p['q_over'] (the joints chosen so joint_6 has room for the tip) when known."""
+        over, q = p['over'], p.get('q_over')
         T = self.io.ee_pose()
-        if T[2, 3] < over[2] - 0.005:
+        if up and T[2, 3] < over[2] - 0.005:
             self.line(tp.as_pose(T[:3, 3] + [0.0, 0.0, over[2] - T[2, 3]], T[:3, :3]), 'up to carrying height')
-        self.free(over, 'carry the jar over the bowl (upright)', holding=True)
-        self.still_holding('carrying it to the bowl')
+        what = 'carry the jar over the bowl (upright)'
+        if q and hasattr(self.mover, 'move_to_joints') and not self.dry:
+            self.viz_goal(over, what)
+            if not self.ask(f'{what}: move to {fmt(over[:3])} (joint_6 {math.degrees(q[5]):+.0f} deg)?'):
+                raise StepFailed(f'not confirmed: {what}')
+            with self.carrying(True):
+                ok = (self.mover.move_to_joints(ARM_JOINTS, q, pipeline='pilz_industrial_motion_planner',
+                                                planner='PTP') or self.mover.move_to_joints(ARM_JOINTS, q))
+            if not ok:
+                raise StepFailed(f'{what}: no plan to the joints over the bowl (see the MoveIt message above)')
+            self.arrived(over, what)
+        else:
+            self.free(over, what, holding=True)
+        self.regrip('carrying it to the bowl')
 
     def pour_test_over_bowl(self, centre):
         """Pour test (spice pourtest): over the bowl, turn the wrist to pour.test_start_deg, then
@@ -1265,7 +1593,7 @@ class Task:
                              'without --ask)')
         p = self.pour_place(centre, angles=(start, top), way=self.state.get('pour_way'))
         over = p['over']
-        self.carry_over_bowl(over)
+        self.carry_over_bowl(p)
         q_over = None if self.dry else self.arm_joints()
         s = self.tip_direction(None if q_over is None else q_over[5], top, p['ways'])
         self.turn_wrist(over, q_over, s * start, f'pour test: tip to {pr["test_start_deg"]:.0f} deg')
@@ -1306,7 +1634,7 @@ class Task:
             self.log(f'no key pressed up to {pr["test_max_deg"]:.0f} deg: recorded as "not poured"')
         self.record_pour_test(measured if poured else None, angle)
         self.turn_wrist(over, q_over, 0.0, 'jar upright again', ask=False)
-        self.still_holding('after the pour test')
+        self.regrip('after the pour test')
 
     def holes_note(self):
         """For pour_tests.csv: were the shaker holes lined up at the bottom when it tipped?"""
@@ -1336,7 +1664,7 @@ class Task:
 
     def step6_return_to_stand(self):
         self.need('stand_seat', 'R_stand')
-        self.still_holding('before taking it back to the stand')
+        self.regrip('before taking it back to the stand')
         cfg = self.cfg
         seat = np.array(self.state['stand_seat'])
         seated = tp.seated_top(seat, cfg)
@@ -1347,7 +1675,7 @@ class Task:
         if np.linalg.norm(self.io.ee_pose()[:3, 3] - side['lift'][:3]) > 0.01:
             above = tp.as_pose(np.add(side['lift'][:3], [0.0, 0.0, 0.05]), side['R'])
             self.free(above, 'carry the jar back over the stand (upright)', holding=True)
-            self.still_holding('carrying it back to the stand')
+            self.regrip('carrying it back to the stand')
         self.line(side['lift'], 'over the stand pocket (side grasp)')
         self.still_holding('bringing it back to the stand')
         self.line(side['place'], 'lower it into the stand', slow=True)
@@ -1377,6 +1705,7 @@ class Task:
         self.line(grasp, 'down onto the jar in the stand', slow=True)
         self.close_on_jar('top grasp in the stand')
         self.line(approach, 'lift it straight out of the stand', slow=True)
+        self.lifted_straight('top grasp: lifting it out of the stand', grasp, approach, 'stand')
         self.still_holding('lifting it out of the stand')
         self.state['held'] = 'top'
         self.state['grasp_below_top'] = below
@@ -1389,7 +1718,7 @@ class Task:
         top, R = self.track_rack(np.array(self.state['rack_lid_top']), R, 'before putting it back')
         approach, _, place = tp.rack_top_poses(top, R, cfg, self.held_below())
         self.free(approach, 'carry the jar back over its rack slot', holding=True)
-        self.still_holding('carrying it back to the rack')
+        self.regrip('carrying it back to the rack')
         if self.put_in_pocket('rack', top, R, cfg['motion']['approach_clearance'], 'back in the rack') is None \
                 and not self.dry:
             self.line(self.look_pose(top, R), 'camera over the rack slot')

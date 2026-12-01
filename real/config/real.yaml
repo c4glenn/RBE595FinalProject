@@ -32,6 +32,7 @@ base_frame: base_link
 ee_link: end_effector_link
 speed: 0.3                 # MoveIt velocity/acceleration scaling: moves through free space (was 0.1 for all)
 speed_contact: 0.1         # ... and for the moves onto / into / out of something: grasp, lift out, put in
+speed_carry: 0.2           # ... and moves across the table with the jar in the hand, also with the speed slider up
 motion: rrtconnect         # used by helpers/go_home.py only
 cartesian_fallback: false
 
@@ -40,8 +41,10 @@ home: [0.329, -0.017, 0.391, 1.000, -0.017, -0.012, -0.011]
 
 # Where the camera looks from at the start (step 1). It must see the bottle's lid, and should
 # see both rack tags (6, 7) and the stand tag (8). Defaults to home. Check with
-#   python3 tools/check_vision.py --pose survey
-survey: null
+#   spice vision --pose survey
+# Home 5 cm higher: ~13% more table in view (labels still read). Not reachable: home is used.
+# Rack tags or bowl only partly in view: step 1 looks again from above them by itself.
+survey: [0.329, -0.017, 0.441, 1.000, -0.017, -0.012, -0.011]
 # If the stand tag is not seen from the survey pose, the arm goes here (empty-handed, before the
 # pick) to look for it. null = give up instead.
 stand_look: null
@@ -70,11 +73,28 @@ gripper:
   # decides; after that the finger reading below.
   closed: 0.84
   max_effort: 100.0
+  # Closed on a jar the fingers stop at ~0.75, then ease open BY THEMSELVES (~0.013 /s, arm still)
+  # to ~0.666, a grip the jar tips in. Closing again with the same command does nothing; a changed one
+  # squeezes again. So while the jar is held a close goal goes out every resqueeze_period s,
+  # alternating closed and resqueeze_alt (spice_task/grip_keeper.py). 0 = off. Check: spice griptest.
+  resqueeze_period: 1.0
+  resqueeze_alt: 0.80
   # Finger check after closing (right_finger_bottom_joint):
   moved_min: 0.15          # below this the fingers did not move (gripper fault)
   # At/above this they closed on nothing (an empty close reads ~0.83): checked again while carrying.
-  # Was 0.77: a good side wrap that crept to 0.77 failed.
-  holding_max: 0.81
+  # Was 0.77: a good side wrap that crept to 0.77 failed. Was 0.81: with the re-squeeze (below) a
+  # taped jar held firmly reads 0.81 (0.742 -> 0.810 in ~20 s). An empty close reaches the 0.84
+  # command within the controller's 0.01 tolerance, so >= 0.83; re-grips also go by the gripper's
+  # own "stalled" answer (stopped on something = the jar is there).
+  holding_max: 0.825
+  # Lifting it out of a pocket, the fingers pushed open more than this since they closed on it: the
+  # jar tipped in them on the way up (step 4 on the arm: 0.78 -> 0.71, the jar visibly tilted):
+  # put back, let go, the step stops. The top grasp out of the rack read 0.04-0.05 at 0.025.
+  lift_open: 0.06
+  # Closing again while carrying, the fingers stop this much wider than when the jar was grasped:
+  # it has tipped in them (seen on the arm, also with tape on the jar): a WARNING in the log (not a
+  # stop: placing looks at the lid afterwards).
+  turned_open: 0.06
   # end_effector_link -> finger-pad centre, along the approach (+z). The URDF's tool_frame says
   # 0.130, but on the real arm the pads grip ~2 cm further out: at 0.130 the top grasp put the
   # fingertips on the rack and the side grasp pushed the jar into the palm. Measured: 0.150.
@@ -147,21 +167,30 @@ stand:
 jar:
   height: 0.0813            # base to lid top, MEASURE
   lid_diameter: 0.050       # MEASURE (rack_cad CAP_D)
-  top_grasp_below_top: 0.015   # top grasp (step 2, out of the rack): finger-pad centre this far below the lid top
-  # Step 7's top grasp, the one the jar is then inserted into its rack slot with (step 8). At 0.015
-  # the pads hold the lid's lower edge only (lid 14 mm tall, 50 mm; glass body 48 mm), a line of
-  # contact the jar pivots about, and its bottom (81 mm down) came to the slot 5+ mm off and caught
-  # on the mouth's rim. 0.025: pads on the glass body. Not deeper: the fingertips reach ~0.175 from
-  # end_effector_link (at reach 0.130 ~ 0.035 here they touched the rack); 0.025 leaves ~1 cm
-  # above the rack top / the stand's rim.
-  insert_grasp_below_top: 0.025
-  # side grasp: finger-pad centre this far below the lid top. Was 0.033: the lower finger then
-  # passed ~5 mm over the stand's cup rim (61 mm below the lid top). 0.025 = 8 mm more room.
-  side_grasp_below_top: 0.025
+  # Finger-pad centre this far below the lid top, for each grasp. The lid (14 mm tall) is 50 mm
+  # across, the body 48 mm: a pad that reaches up onto the lid touches ONLY the lid's lower edge, a
+  # short line the jar pivots about (seen on the arm: tilted ~20 deg in the side grasp; re-closing
+  # 0.07-0.11 wider in the top grasp). So the pads (~24 mm tall) must sit wholly on the body: centre
+  # at least 14 + 12 + a few mm down. 0.030: pad top edge 18 mm down, 4 mm below the lid. Was 0.015
+  # (pads on the lid edge), then 0.025 (pad top edge still 1 mm on the lid).
+  # Not much deeper: the fingertips reach ~0.025 past the pad centre; at 0.030 they stop ~6 mm above
+  # the rack top (61 mm below the lid top) and the side grasp's lower finger ~8 mm over the stand's
+  # cup rim (it was 5 mm at 0.033).
+  top_grasp_below_top: 0.030      # step 2, out of the rack
+  insert_grasp_below_top: 0.030   # step 7, the grasp it is put back in the rack with (step 8)
+  side_grasp_below_top: 0.030     # step 4, side grasp in the stand
 
 motion:
   approach_clearance: 0.10  # stand-off before/after a grasp, along the approach
+  # Step 4's side grasp: a direction whose hand (wrist to fingertips, at jar height) comes closer
+  # than this to the rack or a jar standing in it is skipped (it would sweep the rack's jars).
+  side_keepout: 0.06
   place_drop: 0.004         # let go with the jar's bottom this far above the pocket floor (lowered all the way)
+  # The same for the top grasp (steps 3, 8): held there, the jar slides down in the fingers on the
+  # way (re-closing stops 0.07-0.11 wider). At 0.004 its bottom then met the floor early and the hand
+  # pushed it on: crooked in the stand, the stand nudged 4 mm, step 4 then pulled it out. 0.012: the
+  # bottom 8 mm inside the 20 mm pocket, so it still goes in straight.
+  top_place_drop: 0.012
   # Or let go with its bottom this far above the pocket MOUTH and let it drop the last 2 cm (tried
   # 0.003: the drop tilted it). null = lower it all the way in (place_drop), held straight by the
   # body grasp (jar.insert_grasp_below_top)
@@ -241,14 +270,16 @@ labels:
   min_score: -2.0           # a reading counts if its per-letter CTC log-likelihood is at least this
   min_margin: 1.0           # ... and it beats the next-best name by this
   max_dist: 0.05            # a label belongs to a lid if it is within this of the lid's centre (on the lid plane)
-  # Shaker holes: step 4 finds them on the jar in the stand and side-grasps so that, tipped in
-  # step 5, they are at the bottom of the lid. Two ways to find them:
+  # Shaker holes: found on the jar in the rack (step 1/2); step 3 turns the wrist before the stand
+  # so the usual side grasp, tipped the way joint_6 has room for over the bowl, puts them at the
+  # bottom of the lid; step 4 looks again only to set the tip way. Two ways to find them:
   #   text: on our jars the holes are on the side of the lid "below" the label's text;
   #   dots: the holes themselves (spice_task/holes.py: dark round dots on the lid, seen top-down).
   # dots: use the dots (the text if none found) | below_text: use the text only | compare: use the
-  # text, log the dots next to it ("text and dots differ by N deg") | off: grasp as before.
-  holes: dots
-  holes_min_align: 0.7      # |cos| of the holes vs the finger axis to accept (1 = holes straight down when tipped)
+  # text, log the dots next to it ("text and dots differ by N deg") | off: no wrist turn, tip either way.
+  # off for now: the jar is assumed to sit in the rack with its holes the right way already (the
+  # hole looks + wrist turn before the stand caused more trouble than they fixed); dots turns it on.
+  holes: 'off'               # quoted: bare off is YAML for false
   captions: false           # pictures: "lid N <spice> / z" under each lid (spice vision --captions turns them on);
                             # off, the lid numbers and names are in the text at the top / the log
 
@@ -261,9 +292,16 @@ checks:
   max_aims: 3
   # After letting go in a pocket (steps 3, 8) the lid is measured: within reseat_tolerance of the
   # pocket axis = in; up to seat_tolerance = in, a bit off (logged); more = stop. reseat_tries > 0 would
-  # pick a leaning jar up again and retry (off: get it in right the first time instead)
+  # pick a leaning jar up again and retry. Tried 1 on the arm: picked up top-down where it leaned and
+  # let go again, the jar fell over in the slot (worse than leaning). Keep 0: stop, fix it by hand.
   reseat_tolerance: 0.005
   reseat_tries: 0
+  # Step 8 (and a resumed step 2) measure rack tags 6/7 again before putting the jar back. From that
+  # pose (higher, wrist turned, other side) they read 2-5 mm off the survey every run although the
+  # rack was not touched (the jars beside the slot stayed within 1 mm): following that put the jar
+  # 4-5 mm off a pocket with 1 mm play -> on the rim, leaning (3 of 4 runs). A smaller "move" than
+  # this is that noise: the slot stays where step 1 saw the jar sitting (close look, look-move-look).
+  rack_moved_min: 0.010
   # "Is the jar in the pocket?" = the pocket now compared with reference pictures (reference.py):
   # stand empty (step 1), stand with jar (step 3), rack slot with jar (step 1), slot empty (step 2).
   compare_margin: 0.008     # compared area: lid radius + this, around the pocket centre

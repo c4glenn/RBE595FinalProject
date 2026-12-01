@@ -148,9 +148,25 @@ them:
 The real-robot pipeline is in `real/` (details: [real/README.md](real/README.md)). It does not
 use colcon: one script starts the robot and camera drivers, runs the task, then stops them.
 
-**One-time setup:** install the Kinova driver (`ros2_kortex`) in `$KORTEX_WS`,
-`underlay_ws/install` or `~/kortex_ws/install`. Then, **in each new terminal** (nothing is written
-to `~/.bashrc`), run:
+**Build (once per computer):** the real pipeline is plain Python, so `workspace/` does **not**
+need `colcon build` for it. Only the Kinova driver (`ros2_kortex`, not on apt for Jazzy) must be
+built, plus a few apt packages (MoveIt, the RealSense driver, OpenCV/scipy/yaml):
+
+```bash
+git submodule update --init --recursive
+```
+
+```bash
+real/install.sh
+```
+
+`real/install.sh` installs the apt packages and builds the driver into `underlay_ws/install` (the
+same underlay as the sim build above: running it again rebuilds it, which takes a while). Driver built somewhere
+else? Set `KORTEX_WS=/path/to/install` instead. After a later `git pull`, nothing needs
+rebuilding: changes in `real/` are used on the next run (rebuild the underlay only if the
+`underlay_ws` submodule itself changed).
+
+Then, **in each new terminal** (nothing is written to `~/.bashrc`), run:
 
 ```bash
 source real/activate.sh
@@ -170,7 +186,9 @@ This sources ROS 2 Jazzy and the driver, and adds the `spice` command. Without i
 | `spice full` | the whole task, steps 1-8 (find, top grasp, stand, side regrasp, shake over the bowl, stand, top regrasp, rack) |
 | `spice full --steps 1-4,6-8` | the whole task without the shake |
 | `spice resume 7-8` | carries on from the last run's saved state with the steps given |
+| `spice recipe` | window: pick spices in order, Start runs the whole task for each; speed slider and EMERGENCY STOP button |
 | `spice home` | gets the arm home safely from where a run stopped (back out, up, home) |
+| `spice estop` | software emergency stop from any terminal: cancels every arm motion, the arm holds where it is |
 | `spice jog` | moves the arm by hand from the terminal |
 | `spice bringup` | only starts the robot and camera (stays in the foreground) |
 
@@ -186,11 +204,16 @@ This sources ROS 2 Jazzy and the driver, and adds the `spice` command. Without i
 | `--show` | pops up each picture as it is taken |
 | `--home` | goes home at the end without asking |
 | `--go-home` | no steps, just goes home safely (what `spice home` uses) |
+| `--speed 0.5` | free-space speed (0.05-0.8; contact moves keep a third, at most 0.25) |
 
 **While it runs:** moves are automatic. **Any key pauses**: the move in progress is cancelled and
 the arm stops where it is. Then **Enter / space / c** carries on (the move is planned again from
-there), and **q** (or Ctrl-C at any time) stops the run. After a stop, `spice home` gets the arm
-out safely, and `spice resume <steps>` carries on.
+there), and **q** (or Ctrl-C at any time) stops the run; **x** after a pause stops it and leaves the
+arm where it is. **Esc** is an emergency stop: the move is cancelled and the run ends at once, arm
+left where it stopped. From another terminal, `spice estop` cancels every arm motion. In the recipe
+window (`spice recipe`) the red **EMERGENCY STOP** button does both, and a slider sets the speed
+during the run. After a stop, `spice home` gets the arm out safely, and `spice resume <steps>`
+carries on.
 
 **Environment variables** (put them in front, e.g. `NO_BRINGUP=1 spice full`):
 

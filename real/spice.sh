@@ -10,10 +10,15 @@
 #   real/spice.sh full             the whole task, steps 1-8 (--steps 1-4,6-8 skips the shake)
 #   real/spice.sh pourtest         the whole task, but step 5 tips slowly: press a key when it pours (angle ->
 #                                  real/data/pour_tests.csv). After a failure: spice resume 5,6,7,8 --pour-test
-#   real/spice.sh recipe           window: pick spices in order, Start runs the whole task for each
+#   real/spice.sh recipe           window: pick spices in order, Start runs the whole task for each;
+#                                  speed slider, EMERGENCY STOP button (Esc)
 #   real/spice.sh resume 4,6,7,8   carry on from the last run's saved state
+#   real/spice.sh estop            software emergency stop from any terminal: cancel every arm motion now
+#                                  (the arm holds where it is; not a substitute for the hardware e-stop)
 #   real/spice.sh home             get the arm home safely from where a run stopped (back out, up, home)
+#   real/spice.sh open             open the gripper where the arm is (hold the jar: it falls)
 #   real/spice.sh jog              move the arm by hand from the terminal (joints, x/y/z, save poses)
+#   real/spice.sh griptest         arm still: close on a jar held in the fingers, watch the finger reading
 #   real/spice.sh bringup          only start robot + camera (stays in the foreground)
 #
 # Shortcut for this terminal only (nothing written to ~/.bashrc):  source real/activate.sh
@@ -239,7 +244,10 @@ case "$cmd" in
   resume)  source_ros; start_bringup; steps="${1:?give the steps, e.g. real/spice.sh resume 4,6,7,8}"; shift
            task --steps "$steps" --resume "$@" ;;
   home)    source_ros; start_bringup; task --go-home --resume "$@" ;;
+  open)    source_ros; NO_CAMERA=1 start_bringup; task --open-gripper ;;
+  estop)   source_ros; python3 "$HERE/helpers/estop.py" ;;
   jog)     source_ros; NO_CAMERA=1 start_bringup; python3 "$HERE/tools/jog.py" ;;
+  griptest) source_ros; NO_CAMERA=1 start_bringup; python3 "$HERE/tools/grip_test.py" ;;
   bringup) source_ros; start_bringup; say "robot + camera running; Ctrl-C to stop"; wait ;;
   alias)   say "Per-terminal shortcut, nothing saved:  source $HERE/activate.sh" ;;
   *) awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0" ;;

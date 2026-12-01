@@ -188,6 +188,16 @@ class TaskIO(Node):
         return bool(r.reached_goal or r.stalled)
 
 
+    def send_gripper_async(self, position):
+        """A gripper goal sent without waiting for it (GripKeeper's re-squeeze). False if the
+        gripper action is not up."""
+        if not self.gripper_client.server_is_ready():
+            return False
+        goal = GripperCommand.Goal()
+        goal.command.position, goal.command.max_effort = float(position), float(self.cfg['gripper']['max_effort'])
+        self.gripper_client.send_goal_async(goal)
+        return True
+
     # ------------------------------------------------------------------ RViz
     def publish_picture(self, bgr):
         msg = Image()

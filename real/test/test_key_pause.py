@@ -54,6 +54,32 @@ def test_pause_and_go():
     print('key pause ok')
 
 
+def test_x_and_esc():
+    kp, master, log = keys()
+    os.write(master, b' ')                        # pause, then x: stop and leave the arm
+    wait(kp.requested)
+    os.write(master, b'x')
+    try:
+        kp.hold()
+        raise AssertionError('x did not stop')
+    except KeyboardInterrupt:
+        pass
+    assert kp.leave
+    kp.close()
+    kp, master, log = keys()
+    os.write(master, b'\x1b')                     # Esc: emergency stop at once, no pause first
+    wait(kp.requested)
+    assert kp.leave
+    for check in (kp.hold, kp.take):              # take(): the pour test's "it pours" key ends too
+        try:
+            check()
+            raise AssertionError(f'{check.__name__} did not stop after Esc')
+        except KeyboardInterrupt:
+            pass
+    kp.close()
+    print('x and Esc ok')
+
+
 class Future:
     def __init__(self, value=None, done=False):
         self.value, self._done = value, done
@@ -143,5 +169,6 @@ def test_mover_cancel_and_again():
 
 if __name__ == '__main__':
     test_pause_and_go()
+    test_x_and_esc()
     test_mover_cancel_and_again()
     print('\nALL OK')

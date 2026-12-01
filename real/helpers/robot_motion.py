@@ -98,6 +98,14 @@ class ArmMover:
         self.last_fraction = None
         self.last_planner = None
         self.pause = None                  # helpers/key_pause.KeyPause: any key stops the move
+        self.live_speed = None             # helpers/live_speed.LiveSpeed: speed changed during a run
+
+    def scaling(self):
+        """MoveIt velocity / acceleration scaling for the move about to be planned: self.speed
+        (the config's speed or speed_contact, as the task set it), changed by live_speed."""
+        v = self.live_speed.scaling(self.speed) if self.live_speed is not None else max(0.01, min(1.0, float(self.speed)))
+        cap = getattr(self, 'cap', None)            # carrying the jar: never faster than this
+        return min(v, cap) if cap else v
 
     def wait_until_ready(self, timeout=120.0):
         deadline = time.time() + timeout
@@ -134,16 +142,20 @@ class ArmMover:
                                        tolerance_above=(hi - lo) / 2, tolerance_below=(hi - lo) / 2, weight=1.0))
         return out
 
-    def ik(self, pose, guard=True, timeout=0.5):
+    def ik(self, pose, guard=True, timeout=0.5, seed=None):
         """Arm joint angles {name: rad} that put end_effector_link at `pose`, collision-free (MoveIt's
         planning scene: table, camera, ...) and in the guard's shape, seeded from the current joints
-        (so the nearest solution); None if there is none. Raises RuntimeError without the IK service."""
+        (so the nearest solution), or from `seed` ({name: rad}, e.g. the wrist flipped); None if there is
+        none. Raises RuntimeError without the IK service."""
         if not self.ik_client.wait_for_service(timeout_sec=2.0):
             raise RuntimeError('compute_ik service not available')
         req = GetPositionIK.Request()
         r = req.ik_request
         r.group_name, r.ik_link_name, r.avoid_collisions = self.group, self.ee_link, True
         r.robot_state.is_diff = True
+        if seed:
+            r.robot_state.joint_state.name = list(seed)
+            r.robot_state.joint_state.position = [float(v) for v in seed.values()]
         r.pose_stamped.header.frame_id = self.base_frame
         r.pose_stamped.pose = list_to_pose(pose)
         r.timeout = Duration(sec=int(timeout), nanosec=int((timeout % 1) * 1e9))
@@ -190,32 +202,42 @@ class ArmMover:
 
     @again_after_pause
     def move_cartesian(self, pose, quiet=False):
-        """quiet: the caller falls back to a planned move, so a partial line is not an error."""
-        if not self.wait_until_ready(timeout=10.0):
-            return False
-        req = GetCartesianPath.Request()
-        req.header.frame_id, req.group_name, req.link_name = self.base_frame, self.group, self.ee_link
-        req.start_state.is_diff = True
-        req.waypoints = [list_to_pose(pose)]
-        req.max_step = self.max_step
-        req.avoid_collisions = True
-        req.max_velocity_scaling_factor = req.max_acceleration_scaling_factor = self.speed
-        res = wait_for(self.cart_client.call_async(req), timeout=15.0)
-        if res is None:
-            self.log.error('compute_cartesian_path did not answer')
-            return False
-        self.last_fraction = res.fraction
-        if res.fraction < 0.999:
-            if not quiet:
-                self.log.error(f'Straight line only {res.fraction:.0%} feasible (joint limit, singularity or '
-                               'collision on the way); not moving')
-            return False
-        jump = max_joint_jump(res.solution)
-        if jump > self.max_jump:
-            self.log.error(f'Straight line needs a sudden joint jump of {jump:.2f} rad (wrist/elbow flip); '
-                           'not moving')
-            return False
-        return self._check(self._send(self.exec_client, ExecuteTrajectory.Goal(trajectory=res.solution)))
+        """quiet: the caller falls back to a planned move, so a partial line is not an error.
+        Stopped part way by the controller side (MoveIt -7: e.g. the execution monitor cancelling
+        it while the control loop ran late): planned again once from where the arm stopped."""
+        for attempt in range(2):
+            if not self.wait_until_ready(timeout=10.0):
+                return False
+            req = GetCartesianPath.Request()
+            req.header.frame_id, req.group_name, req.link_name = self.base_frame, self.group, self.ee_link
+            req.start_state.is_diff = True
+            req.waypoints = [list_to_pose(pose)]
+            req.max_step = self.max_step
+            req.avoid_collisions = True
+            req.max_velocity_scaling_factor = req.max_acceleration_scaling_factor = self.scaling()
+            res = wait_for(self.cart_client.call_async(req), timeout=15.0)
+            if res is None:
+                self.log.error('compute_cartesian_path did not answer')
+                return False
+            self.last_fraction = res.fraction
+            if res.fraction < 0.999:
+                if not quiet:
+                    self.log.error(f'Straight line only {res.fraction:.0%} feasible (joint limit, singularity or '
+                                   'collision on the way); not moving')
+                return False
+            jump = max_joint_jump(res.solution)
+            if jump > self.max_jump:
+                self.log.error(f'Straight line needs a sudden joint jump of {jump:.2f} rad (wrist/elbow flip); '
+                               'not moving')
+                return False
+            result = self._send(self.exec_client, ExecuteTrajectory.Goal(trajectory=res.solution))
+            if attempt == 0 and result is not None and result.error_code.val == -7:
+                self.log.warning('the straight line was stopped part way (MoveIt -7); planning it again '
+                                 'from where the arm is')
+                time.sleep(0.3)
+                continue
+            return self._check(result)
+        return False
 
     def reachable(self, pose):
         """Can the arm put end_effector_link at `pose` (joint limits, no collision)? MoveIt's IK,
@@ -255,7 +277,7 @@ class ArmMover:
         r = goal.request
         r.group_name, r.pipeline_id, r.planner_id = self.group, 'ompl', 'RRTConnectkConfigDefault'
         r.allowed_planning_time, r.num_planning_attempts = 5.0, 5
-        r.max_velocity_scaling_factor = r.max_acceleration_scaling_factor = self.speed
+        r.max_velocity_scaling_factor = r.max_acceleration_scaling_factor = self.scaling()
         r.start_state.is_diff = True
         r.goal_constraints.append(Constraints(position_constraints=[position],
                                               orientation_constraints=[orientation],
@@ -279,7 +301,7 @@ class ArmMover:
         r = goal.request
         r.group_name, r.pipeline_id, r.planner_id = self.group, pipeline, planner
         r.allowed_planning_time, r.num_planning_attempts = 5.0, 5
-        r.max_velocity_scaling_factor = r.max_acceleration_scaling_factor = self.speed
+        r.max_velocity_scaling_factor = r.max_acceleration_scaling_factor = self.scaling()
         r.start_state.is_diff = True
         r.goal_constraints.append(constraints)
         goal.planning_options.plan_only = False
